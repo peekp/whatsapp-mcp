@@ -28,6 +28,7 @@ import (
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -200,10 +201,73 @@ type SendMessageRequest struct {
 	Recipient string `json:"recipient"`
 	Message   string `json:"message"`
 	MediaPath string `json:"media_path,omitempty"`
+	// Mentions: phone numbers or JIDs; the text must carry "@<number>" for each.
+	Mentions []string `json:"mentions,omitempty"`
+	// DryRun builds the message and returns it as JSON without sending it.
+	DryRun bool `json:"dry_run,omitempty"`
+}
+
+// mentionPair maps the user written after "@" in the text to the JID WhatsApp must be told.
+type mentionPair struct {
+	written string
+	target  types.JID
+}
+
+// applyMentions rewrites "@<written>" to "@<target user>" and lists the mentioned JIDs.
+// Every mention must appear in the text, so a mention never notifies invisibly.
+func applyMentions(text string, pairs []mentionPair) (string, []string, error) {
+	var jids []string
+	for _, p := range pairs {
+		token := "@" + p.written
+		if !strings.Contains(text, token) {
+			return "", nil, fmt.Errorf("mention %s is not in the text; write %s where the name should be", p.written, token)
+		}
+		text = strings.ReplaceAll(text, token, "@"+p.target.User)
+		jids = append(jids, p.target.String())
+	}
+	return text, jids, nil
+}
+
+// resolveMentions parses each mention and, in a group that addresses members by LID
+// (as the founders' group does), swaps a phone number for that member's LID, the form
+// the WhatsApp apps use there.
+func resolveMentions(client *whatsmeow.Client, recipientJID types.JID, mentions []string) ([]mentionPair, error) {
+	useLID := false
+	if recipientJID.Server == types.GroupServer {
+		info, err := client.GetGroupInfo(context.Background(), recipientJID)
+		if err != nil {
+			return nil, fmt.Errorf("cannot read group info for mentions: %v", err)
+		}
+		useLID = info.AddressingMode == types.AddressingModeLID
+	}
+	var pairs []mentionPair
+	for _, m := range mentions {
+		m = strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(m), " ", ""), "+")
+		var jid types.JID
+		if strings.Contains(m, "@") {
+			parsed, err := types.ParseJID(m)
+			if err != nil {
+				return nil, fmt.Errorf("bad mention %q: %v", m, err)
+			}
+			jid = parsed
+		} else {
+			jid = types.NewJID(m, types.DefaultUserServer)
+		}
+		written := jid.User
+		if useLID && jid.Server == types.DefaultUserServer {
+			lid, err := client.Store.LIDs.GetLIDForPN(context.Background(), jid)
+			if err != nil || lid.IsEmpty() {
+				return nil, fmt.Errorf("no LID known for %s in this LID group; not sending", jid.User)
+			}
+			jid = lid
+		}
+		pairs = append(pairs, mentionPair{written: written, target: jid})
+	}
+	return pairs, nil
 }
 
 // Function to send a WhatsApp message
-func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string) (bool, string) {
+func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string, mentions []string, dryRun bool) (bool, string) {
 	if !client.IsConnected() {
 		return false, "Not connected to WhatsApp"
 	}
@@ -276,6 +340,17 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 			mediaType = whatsmeow.MediaVideo
 			mimeType = "video/quicktime"
 
+		// Document types with a known mimetype, so the receiver opens them in the right app
+		case "pdf":
+			mediaType = whatsmeow.MediaDocument
+			mimeType = "application/pdf"
+		case "docx":
+			mediaType = whatsmeow.MediaDocument
+			mimeType = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+		case "xlsx":
+			mediaType = whatsmeow.MediaDocument
+			mimeType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
 		// Document types (for any other file type)
 		default:
 			mediaType = whatsmeow.MediaDocument
@@ -347,6 +422,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		case whatsmeow.MediaDocument:
 			msg.DocumentMessage = &waProto.DocumentMessage{
 				Title:         proto.String(mediaPath[strings.LastIndex(mediaPath, "/")+1:]),
+				FileName:      proto.String(mediaPath[strings.LastIndex(mediaPath, "/")+1:]),
 				Caption:       proto.String(message),
 				Mimetype:      proto.String(mimeType),
 				URL:           &resp.URL,
@@ -357,8 +433,26 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 				FileLength:    &resp.FileLength,
 			}
 		}
+	} else if len(mentions) > 0 {
+		pairs, err := resolveMentions(client, recipientJID, mentions)
+		if err != nil {
+			return false, err.Error()
+		}
+		text, jids, err := applyMentions(message, pairs)
+		if err != nil {
+			return false, err.Error()
+		}
+		msg.ExtendedTextMessage = &waProto.ExtendedTextMessage{
+			Text:        proto.String(text),
+			ContextInfo: &waProto.ContextInfo{MentionedJID: jids},
+		}
 	} else {
 		msg.Conversation = proto.String(message)
+	}
+
+	if dryRun {
+		out, _ := protojson.Marshal(msg)
+		return true, "DRY RUN, not sent to " + recipientJID.String() + ": " + string(out)
 	}
 
 	// Send message
@@ -641,7 +735,7 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	}
 
 	// Download the media using whatsmeow client
-	mediaData, err := client.Download(downloader)
+	mediaData, err := client.Download(context.Background(), downloader)
 	if err != nil {
 		return false, "", "", "", fmt.Errorf("failed to download media: %v", err)
 	}
@@ -668,8 +762,13 @@ func extractDirectPathFromURL(url string) string {
 
 	pathPart := parts[1]
 
-	// Remove query parameters
-	pathPart = strings.SplitN(pathPart, "?", 2)[0]
+	// Do NOT strip the query string. whatsmeow builds the download URL as
+	//   https://%s%s&hash=%s&mms-type=%s&__wa-mms=
+	// appending "&hash=..." directly after directPath, so directPath must already
+	// carry the inline-signed query (?ccb=11-4&oh=...&oe=...&_nc_sid=...&mms3=true).
+	// Stripping it leaves a URL with no "?" at all, and Meta's CDN answers
+	// HTTP 403 "Bad URL hash" for every media download.
+	// See lharries/whatsapp-mcp issue #222 / PR #270.
 
 	// Create proper direct path format
 	return "/" + pathPart
@@ -706,7 +805,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		fmt.Println("Received request to send message", req.Message, req.MediaPath)
 
 		// Send the message
-		success, message := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath)
+		success, message := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath, req.Mentions, req.DryRun)
 		fmt.Println("Message sent", success, message)
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
@@ -774,6 +873,52 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		})
 	})
 
+	// Ask WhatsApp for more message history. requestHistorySync already existed but
+	// had no caller: the "Type 'help' for commands" prompt has no stdin loop, and under
+	// launchd there is no stdin at all. Exposing it here is the only way to trigger it.
+	http.HandleFunc("/api/history-sync", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+
+		var req struct {
+			ChatJID string `json:"chat_jid"`
+			Count   int    `json:"count"`
+		}
+		json.NewDecoder(r.Body).Decode(&req) // body is optional
+		if req.Count <= 0 {
+			req.Count = 50 // whatsmeow's recommended batch size
+		}
+
+		anchor, err := messageStore.getOldestMessage(req.ChatJID)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]any{
+				"success": false,
+				"message": fmt.Sprintf("no anchor message found: %v", err),
+			})
+			return
+		}
+
+		before, _ := messageStore.getMessageCount()
+		if err := requestHistorySync(client, anchor, req.Count); err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			json.NewEncoder(w).Encode(map[string]any{"success": false, "message": err.Error()})
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{
+			"success":        true,
+			"message":        "history sync requested; the server streams it back asynchronously",
+			"anchorID":       anchor.ID,
+			"anchorChat":     anchor.Chat.String(),
+			"anchorTime":     anchor.Timestamp,
+			"requestedCount": req.Count,
+			"messagesBefore": before,
+		})
+	})
+
 	// Start the server
 	serverAddr := fmt.Sprintf(":%d", port)
 	fmt.Printf("Starting REST API server on %s...\n", serverAddr)
@@ -800,14 +945,14 @@ func main() {
 		return
 	}
 
-	container, err := sqlstore.New("sqlite3", "file:store/whatsapp.db?_foreign_keys=on", dbLog)
+	container, err := sqlstore.New(context.Background(), "sqlite3", "file:store/whatsapp.db?_foreign_keys=on", dbLog)
 	if err != nil {
 		logger.Errorf("Failed to connect to database: %v", err)
 		return
 	}
 
 	// Get device store - This contains session information
-	deviceStore, err := container.GetFirstDevice()
+	deviceStore, err := container.GetFirstDevice(context.Background())
 	if err != nil {
 		if err == sql.ErrNoRows {
 			// No device exists, create one
@@ -973,7 +1118,7 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 
 		// If we didn't get a name, try group info
 		if name == "" {
-			groupInfo, err := client.GetGroupInfo(jid)
+			groupInfo, err := client.GetGroupInfo(context.Background(), jid)
 			if err == nil && groupInfo.Name != "" {
 				name = groupInfo.Name
 			} else {
@@ -988,7 +1133,7 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 		logger.Infof("Getting name for contact: %s", chatJID)
 
 		// Just use contact info (full name)
-		contact, err := client.Store.Contacts.GetContact(jid)
+		contact, err := client.Store.Contacts.GetContact(context.Background(), jid)
 		if err == nil && contact.FullName != "" {
 			name = contact.FullName
 		} else if sender != "" {
@@ -1147,40 +1292,67 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 	fmt.Printf("History sync complete. Stored %d messages.\n", syncedCount)
 }
 
-// Request history sync from the server
-func requestHistorySync(client *whatsmeow.Client) {
-	if client == nil {
-		fmt.Println("Client is not initialized. Cannot request history sync.")
-		return
+// Request history sync from the server.
+//
+// On-demand history sync pages BACKWARDS from an anchor message, so whatsmeow needs a
+// real *types.MessageInfo: passing nil dereferences a nil pointer inside
+// BuildHistorySyncRequest and panics. The request also has to go out via SendPeerMessage
+// (a self-addressed peer message), not SendMessage to status@s.whatsapp.net.
+// The reply arrives asynchronously as an *events.HistorySync of type ON_DEMAND.
+func requestHistorySync(client *whatsmeow.Client, anchor *types.MessageInfo, count int) error {
+	if client == nil || !client.IsConnected() {
+		return fmt.Errorf("client is not connected")
 	}
-
-	if !client.IsConnected() {
-		fmt.Println("Client is not connected. Please ensure you are connected to WhatsApp first.")
-		return
-	}
-
 	if client.Store.ID == nil {
-		fmt.Println("Client is not logged in. Please scan the QR code first.")
-		return
+		return fmt.Errorf("client is not logged in")
+	}
+	if anchor == nil {
+		return fmt.Errorf("no anchor message: cannot page backwards without one")
 	}
 
-	// Build and send a history sync request
-	historyMsg := client.BuildHistorySyncRequest(nil, 100)
+	historyMsg := client.BuildHistorySyncRequest(anchor, count)
 	if historyMsg == nil {
-		fmt.Println("Failed to build history sync request.")
-		return
+		return fmt.Errorf("failed to build history sync request")
 	}
 
-	_, err := client.SendMessage(context.Background(), types.JID{
-		Server: "s.whatsapp.net",
-		User:   "status",
-	}, historyMsg)
+	if _, err := client.SendPeerMessage(context.Background(), historyMsg); err != nil {
+		return fmt.Errorf("failed to send history sync request: %v", err)
+	}
+	fmt.Printf("History sync requested: %d messages before %s in %s\n",
+		count, anchor.ID, anchor.Chat.String())
+	return nil
+}
 
+// getOldestMessage returns the anchor for an on-demand history sync: the oldest message
+// we already hold for a chat. Pass an empty chatJID to use the oldest message overall.
+func (store *MessageStore) getOldestMessage(chatJID string) (*types.MessageInfo, error) {
+	q := `SELECT id, chat_jid, sender, timestamp, is_from_me FROM messages`
+	args := []any{}
+	if chatJID != "" {
+		q += ` WHERE chat_jid = ?`
+		args = append(args, chatJID)
+	}
+	q += ` ORDER BY timestamp ASC LIMIT 1`
+
+	var id, chat, sender string
+	var ts time.Time
+	var fromMe bool
+	if err := store.db.QueryRow(q, args...).Scan(&id, &chat, &sender, &ts, &fromMe); err != nil {
+		return nil, err
+	}
+	chatJIDParsed, err := types.ParseJID(chat)
 	if err != nil {
-		fmt.Printf("Failed to request history sync: %v\n", err)
-	} else {
-		fmt.Println("History sync requested. Waiting for server response...")
+		return nil, fmt.Errorf("bad chat jid %q: %v", chat, err)
 	}
+	return &types.MessageInfo{
+		ID:        id,
+		Timestamp: ts,
+		MessageSource: types.MessageSource{
+			Chat:     chatJIDParsed,
+			IsFromMe: fromMe,
+			IsGroup:  chatJIDParsed.Server == types.GroupServer,
+		},
+	}, nil
 }
 
 // analyzeOggOpus tries to extract duration and generate a simple waveform from an Ogg Opus file
@@ -1345,4 +1517,11 @@ func placeholderWaveform(duration uint32) []byte {
 	}
 
 	return waveform
+}
+
+// getMessageCount returns the number of stored messages (used by /api/history-sync).
+func (store *MessageStore) getMessageCount() (int, error) {
+	var n int
+	err := store.db.QueryRow("SELECT COUNT(*) FROM messages").Scan(&n)
+	return n, err
 }

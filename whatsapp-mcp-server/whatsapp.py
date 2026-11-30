@@ -8,6 +8,7 @@ import json
 import audio
 
 MESSAGES_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'whatsapp-bridge', 'store', 'messages.db')
+WHATSAPP_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'whatsapp-bridge', 'store', 'whatsapp.db')
 WHATSAPP_API_BASE_URL = "http://localhost:8080/api"
 
 @dataclass
@@ -47,6 +48,51 @@ class MessageContext:
     before: List[Message]
     after: List[Message]
 
+def get_contact_name(sender_jid: str) -> Optional[str]:
+    """Resolve a JID to a saved contact name using the bridge's whatsmeow store.
+
+    Senders in group chats are identified by an @lid, which never appears in
+    messages.db. whatsmeow_lid_map maps that lid back to the phone number the
+    contact is actually saved under in whatsmeow_contacts.
+    """
+    if not os.path.exists(WHATSAPP_DB_PATH):
+        return None
+
+    identifier = sender_jid.split('@')[0] if '@' in sender_jid else sender_jid
+    candidates = [sender_jid, f"{identifier}@s.whatsapp.net", f"{identifier}@lid"]
+
+    try:
+        conn = sqlite3.connect(f"file:{WHATSAPP_DB_PATH}?mode=ro", uri=True)
+        cursor = conn.cursor()
+
+        if sender_jid.endswith('@lid'):
+            cursor.execute("SELECT pn FROM whatsmeow_lid_map WHERE lid = ?", (identifier,))
+            row = cursor.fetchone()
+            if row and row[0]:
+                candidates.append(f"{row[0].split('@')[0]}@s.whatsapp.net")
+
+        placeholders = ",".join("?" * len(candidates))
+        cursor.execute(f"""
+            SELECT full_name, business_name, push_name
+            FROM whatsmeow_contacts
+            WHERE their_jid IN ({placeholders})
+        """, candidates)
+        rows = cursor.fetchall()
+
+        # Prefer the saved name over a business name over the self-chosen push name.
+        for column in range(3):
+            for row in rows:
+                if row[column]:
+                    return row[column]
+        return None
+
+    except sqlite3.Error as e:
+        print(f"Database error while resolving contact name: {e}")
+        return None
+    finally:
+        if 'conn' in locals():
+            conn.close()
+
 def get_sender_name(sender_jid: str) -> str:
     try:
         conn = sqlite3.connect(MESSAGES_DB_PATH)
@@ -61,7 +107,16 @@ def get_sender_name(sender_jid: str) -> str:
         """, (sender_jid,))
         
         result = cursor.fetchone()
-        
+
+        # Group senders are @lid and never match a chat JID, and most direct chats
+        # are stored with the bare phone number as their name. Both mean "no name
+        # here" — check the contact store before falling back to the fuzzy match.
+        identifier = sender_jid.split('@')[0] if '@' in sender_jid else sender_jid
+        if not result or not result[0] or result[0] == identifier:
+            contact_name = get_contact_name(sender_jid)
+            if contact_name:
+                return contact_name
+
         # If no result, try looking for the number within JIDs
         if not result:
             # Extract the phone number part if it's a JID
@@ -622,7 +677,7 @@ def get_direct_chat_by_contact(sender_phone_number: str) -> Optional[Chat]:
         if 'conn' in locals():
             conn.close()
 
-def send_message(recipient: str, message: str) -> Tuple[bool, str]:
+def send_message(recipient: str, message: str, mentions: Optional[List[str]] = None, dry_run: bool = False) -> Tuple[bool, str]:
     try:
         # Validate input
         if not recipient:
@@ -633,6 +688,10 @@ def send_message(recipient: str, message: str) -> Tuple[bool, str]:
             "recipient": recipient,
             "message": message,
         }
+        if mentions:
+            payload["mentions"] = mentions
+        if dry_run:
+            payload["dry_run"] = True
         
         response = requests.post(url, json=payload)
         
